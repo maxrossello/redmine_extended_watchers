@@ -37,8 +37,7 @@ class ExtWatchWatchersControllerTest < Redmine::ControllerTest
     Issue.find(6).project.members.find_by(user_id: 7).role_ids = []
   end
 
-  # addable_watcher_users are the first users listed with empty search field
-  # users_for_new_watcher are the users listed after a search string is provided
+  # users_for_new_watcher lists the principals available as watchers
 
   def test_default_users_for_new_watcher_public
     with_settings :plugin_redmine_extended_watchers => { 'policy' => 'default' } do
