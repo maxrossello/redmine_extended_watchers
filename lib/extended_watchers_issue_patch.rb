@@ -38,14 +38,18 @@ module ExtendedWatchersIssuePatch
       prj_clause = "(" + Project.allowed_to_condition(user, :view_issues) + ") AND (" + prj_clause + ")" if user.id and user.logged? and Setting.plugin_redmine_extended_watchers["policy"] == "protected"
       
       # NOTE: Issue from is aliased to 'subtasks' to cope with IssueQuery's :total_estimated_hours QueryColumn
-      watched_issues_clause = " OR ( (#{Issue.table_name}.id IN "+
-                                       "("+
-                                            #Issue.select(:id).from("#{Issue.table_name} subtasks").joins(:watchers).
-                                            Issue.select(:id).joins(:watchers).
-                                            where("#{Watcher.table_name}.user_id" => ([user.id] + user.groups.map(&:id).compact)).to_sql +
-                                       ")"+
-                                    ") AND ( #{prj_clause} )"+
-                                  ")" if user.id && user.logged?
+      # Drive the IN list from the watchers table of the current user. The old
+      # form used "SELECT issues.id FROM issues INNER JOIN watchers ...", which
+      # made MySQL materialize a join over the whole issues table inside an OR.
+      # The result is the same set of issue ids, but the subquery is now bounded
+      # by the number of issues watched by the user (and their groups).
+      watched_issue_ids = Watcher.where(
+        :watchable_type => Issue.base_class.name,
+        :user_id => ([user.id] + user.groups.map(&:id).compact)
+      ).select(:watchable_id)
+
+      watched_issues_clause = " OR ( #{Issue.table_name}.id IN (#{watched_issue_ids.to_sql})" +
+                              " AND ( #{prj_clause} ) )" if user.id && user.logged?
   
       "( " + super(user, options) + "#{watched_issues_clause} ) "
     end
@@ -133,16 +137,6 @@ module ExtendedWatchersIssuePatch
         visible ||= (Setting.plugin_redmine_extended_watchers["policy"] == "protected" && self.indirect_watcher_users.include?(usr || User.current))
         visible
       end
-    end
-
-    # Override the acts_as_watchable default to allow any user with view issues
-    # rights to watch/see this issue.
-    def addable_watcher_users
-      return super if Setting.plugin_redmine_extended_watchers["policy"] == "default"
-      
-      users = self.project.principals.assignable_watchers.sort - self.watcher_users
-      users.reject! {|user| !user.allowed_to?(:view_issues, self.project)}
-      users
     end
     
     # true if user can be added as a watcher
