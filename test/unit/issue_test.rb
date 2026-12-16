@@ -72,6 +72,9 @@ class IssueTestExtendedWatchers < ActiveSupport::TestCase
       assert_nil issues.detect {|issue| !issue.project.is_public?}
       assert_nil issues.detect {|issue| issue.is_private?}
       assert_visibility_match user, issues
+      # scope and instance must agree on the watched private issue in the private project
+      assert_not Issue.visible(user).where(:id => @iprpr.id).exists?
+      assert_not @iprpr.reload.visible?(user)
 
       # and nonmember has no :view_issues permission
       Role.non_member.remove_permission!(:view_issues)
@@ -103,6 +106,15 @@ class IssueTestExtendedWatchers < ActiveSupport::TestCase
       assert_nil issues.detect {|issue| !issue.project.is_public?}
       assert_equal 1, issues.count {|issue| issue.is_private?} # watched private issue in public project
       assert_visibility_match user, issues
+      # protected mode must not grant visibility without a view_issues role:
+      # scope and instance stay hidden in the private project, while the
+      # watched private issue is disclosed in the public project
+      assert_not user.allowed_to?(:view_issues, @pprivate)
+      assert_not Issue.visible(user).where(:id => @iprpr.id).exists?
+      assert_not @iprpr.reload.visible?(user)
+      assert user.allowed_to?(:view_issues, @ppublic)
+      assert Issue.visible(user).where(:id => @ipupr.id).exists?
+      assert @ipupr.reload.visible?(user)
 
       # unless nonmember has no :view_issues permission
       Role.non_member.remove_permission!(:view_issues)
@@ -134,6 +146,9 @@ class IssueTestExtendedWatchers < ActiveSupport::TestCase
       assert_equal 2, issues.count{|issue| !issue.project.is_public?}
       assert_equal 2, issues.count {|issue| issue.is_private?}
       assert_visibility_match user, issues
+      # scope and instance must agree on the watched private issue in the private project
+      assert Issue.visible(user).where(:id => @iprpr.id).exists?
+      assert @iprpr.reload.visible?(user)
 
       # even if nonmember has no :view_issues permission
       Role.non_member.remove_permission!(:view_issues)
@@ -650,7 +665,10 @@ class IssueTestExtendedWatchers < ActiveSupport::TestCase
       Issue.generate!(:project => project1, :tracker_id => 2),
       Issue.generate!(:project => project2, :tracker_id => 2)
     ]
-    hidden_issue = Issue.generate!(:project => project2, :tracker_id => 1)
+    # Private issue on a tracker the role cannot see: both restrictions apply
+    hidden_issue = Issue.generate!(:project => project2, :tracker_id => 1, :is_private => true)
+    # Identical twin that is never watched: it must stay hidden
+    unwatched_issue = Issue.generate!(:project => project2, :tracker_id => 1, :is_private => true)
 
     with_settings :plugin_redmine_extended_watchers => { 'policy' => 'default' } do
       issues = Issue.where(:project_id => [project1.id, project2.id]).visible(user)
@@ -658,15 +676,17 @@ class IssueTestExtendedWatchers < ActiveSupport::TestCase
 
       assert visible_issues.all? {|issue| issue.visible?(user)}
       assert !hidden_issue.visible?(user)
-      
+      assert !unwatched_issue.visible?(user)
+
       # watching does not change behavior
       hidden_issue.add_watcher(user)
-      
+
       issues = Issue.where(:project_id => [project1.id, project2.id]).visible(user)
       assert_equal visible_issues.map(&:id), issues.ids.sort
-      
+
       assert visible_issues.all? {|issue| issue.visible?(user)}
       assert !hidden_issue.visible?(user)
+      assert !unwatched_issue.visible?(user)
     end
   end
 
@@ -692,23 +712,29 @@ class IssueTestExtendedWatchers < ActiveSupport::TestCase
       Issue.generate!(:project => project1, :tracker_id => 2),
       Issue.generate!(:project => project2, :tracker_id => 2)
     ]
-    hidden_issue = Issue.generate!(:project => project2, :tracker_id => 1)
-  
+    # Private issue on a tracker the role cannot see: watching must override
+    # both the private and the tracker restrictions
+    hidden_issue = Issue.generate!(:project => project2, :tracker_id => 1, :is_private => true)
+    # Identical twin that is never watched: it must stay hidden
+    unwatched_issue = Issue.generate!(:project => project2, :tracker_id => 1, :is_private => true)
+
     with_settings :plugin_redmine_extended_watchers => { 'policy' => 'protected' } do
       issues = Issue.where(:project_id => [project1.id, project2.id]).visible(user)
       assert_equal visible_issues.map(&:id), issues.ids.sort
-  
+
       assert visible_issues.all? {|issue| issue.visible?(user)}
       assert !hidden_issue.visible?(user)
-      
+      assert !unwatched_issue.visible?(user)
+
       # watching changes behavior
       hidden_issue.add_watcher(user)
-      
+
       issues = Issue.where(:project_id => [project1.id, project2.id]).visible(user)
       assert_equal (visible_issues + [hidden_issue]).map(&:id), issues.ids.sort
-      
+
       assert (visible_issues + [hidden_issue]).all? {|issue| issue.visible?(user)}
       assert hidden_issue.visible?(user)
+      assert !unwatched_issue.visible?(user)
     end
   end
   
@@ -734,23 +760,29 @@ class IssueTestExtendedWatchers < ActiveSupport::TestCase
       Issue.generate!(:project => project1, :tracker_id => 2),
       Issue.generate!(:project => project2, :tracker_id => 2)
     ]
-    hidden_issue = Issue.generate!(:project => project2, :tracker_id => 1)
-  
+    # Private issue on a tracker the role cannot see: watching must override
+    # both the private and the tracker restrictions
+    hidden_issue = Issue.generate!(:project => project2, :tracker_id => 1, :is_private => true)
+    # Identical twin that is never watched: it must stay hidden
+    unwatched_issue = Issue.generate!(:project => project2, :tracker_id => 1, :is_private => true)
+
     with_settings :plugin_redmine_extended_watchers => { 'policy' => 'extended' } do
       issues = Issue.where(:project_id => [project1.id, project2.id]).visible(user)
       assert_equal visible_issues.map(&:id), issues.ids.sort
-  
+
       assert visible_issues.all? {|issue| issue.visible?(user)}
       assert !hidden_issue.visible?(user)
-      
+      assert !unwatched_issue.visible?(user)
+
       # watching changes behavior
       hidden_issue.add_watcher(user)
-      
+
       issues = Issue.where(:project_id => [project1.id, project2.id]).visible(user)
       assert_equal (visible_issues + [hidden_issue]).map(&:id), issues.ids.sort
-      
+
       assert (visible_issues + [hidden_issue]).all? {|issue| issue.visible?(user)}
       assert hidden_issue.visible?(user)
+      assert !unwatched_issue.visible?(user)
     end
   end
 

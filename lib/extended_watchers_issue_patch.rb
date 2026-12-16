@@ -26,6 +26,13 @@ end
 
 
 module ExtendedWatchersIssuePatch
+  # Project module that grants access to issues. Used to make sure that
+  # watching never discloses issues when the module is disabled.
+  def self.view_issues_project_module
+    permission = Redmine::AccessControl.permission(:view_issues)
+    permission && permission.project_module ? permission.project_module.to_s : 'issue_tracking'
+  end
+
   module ExtendedWatchersIssueClassPatch
   
     def visible_condition(user, options={})
@@ -35,23 +42,69 @@ module ExtendedWatchersIssuePatch
   
       prj_clause = options.nil? || options[:project].nil? ? "1=1" : " #{Project.table_name}.id = #{options[:project].id} AND #{Project.table_name}.status != #{Project::STATUS_ARCHIVED}"
       prj_clause << " OR (#{Project.table_name}.lft > #{options[:project].lft} AND #{Project.table_name}.rgt < #{options[:project].rgt} AND #{Project.table_name}.status != #{Project::STATUS_ARCHIVED})" if !options.nil? and !options[:project].nil? and options[:with_subprojects]
+
+      # Watching must not disclose issues of a project that is not active or
+      # that does not have the issues module enabled. Without this guard the
+      # OR branch used to bypass the project state/module checks done by
+      # Project.allowed_to_condition on the core branch.
+      module_name = ExtendedWatchersIssuePatch.view_issues_project_module
+      project_guard =
+        "#{Project.table_name}.status NOT IN (#{Project::STATUS_ARCHIVED}, #{Project::STATUS_SCHEDULED_FOR_DELETION})" \
+        " AND EXISTS (SELECT 1 AS one FROM #{EnabledModule.table_name} em_watch" \
+        " WHERE em_watch.project_id = #{Project.table_name}.id AND em_watch.name='#{module_name}')"
+      prj_clause = "(#{project_guard}) AND (#{prj_clause})"
       prj_clause = "(" + Project.allowed_to_condition(user, :view_issues) + ") AND (" + prj_clause + ")" if user.id and user.logged? and Setting.plugin_redmine_extended_watchers["policy"] == "protected"
-      
+
       # NOTE: Issue from is aliased to 'subtasks' to cope with IssueQuery's :total_estimated_hours QueryColumn
+
       # Drive the IN list from the watchers table of the current user. The old
       # form used "SELECT issues.id FROM issues INNER JOIN watchers ...", which
       # made MySQL materialize a join over the whole issues table inside an OR.
       # The result is the same set of issue ids, but the subquery is now bounded
       # by the number of issues watched by the user (and their groups).
-      watched_issue_ids = Watcher.where(
-        :watchable_type => Issue.base_class.name,
-        :user_id => ([user.id] + user.groups.map(&:id).compact)
-      ).select(:watchable_id)
 
-      watched_issues_clause = " OR ( #{Issue.table_name}.id IN (#{watched_issue_ids.to_sql})" +
-                              " AND ( #{prj_clause} ) )" if user.id && user.logged?
-  
-      "( " + super(user, options) + "#{watched_issues_clause} ) "
+      # Watcher subquery: issues watched by the user (or their groups) that pass
+      # the project/module checks. The issues table is aliased as "realissue" so
+      # that, in IssueQuery, the gsub that rewrites "issues" into "subtasks"
+      # can be undone for this branch only (see available_columns override).
+
+      watched_subquery = nil
+      if user.id && user.logged? && !user.locked?
+        user_ids = ([user.id] + user.groups.map(&:id).compact).join(',')
+
+        # Project/module checks are applied to the alias "p" (projects) instead
+        # of the real table name, mirroring Project.allowed_to_condition's own
+        # rewriting when it is embedded in a subquery.
+        prj_clause_p = prj_clause.gsub(/\b#{Project.table_name}\b/, 'p')
+
+        watched_subquery =
+          "SELECT #{Watcher.table_name}.watchable_id " \
+          "FROM #{Watcher.table_name} " \
+          "JOIN #{Issue.table_name} realissue ON realissue.id = #{Watcher.table_name}.watchable_id " \
+          "JOIN #{Project.table_name} p ON p.id = realissue.project_id " \
+          "WHERE #{Watcher.table_name}.watchable_type = 'Issue' " \
+          "AND #{Watcher.table_name}.user_id IN (#{user_ids}) " \
+          "AND ( #{prj_clause_p} )"
+      end
+
+      # Alias the joined projects table as "prj" (not "projects") so that SQLite
+      # does not confuse it with the outer "projects" table in scopes such as
+      # TimeEntry.left_join_issue, where "projects" is aliased differently.
+      core_condition = super(user, options).gsub(/\b#{Project.table_name}\b/, 'prj')
+      core_subquery =
+        "SELECT #{Issue.table_name}.id FROM #{Issue.table_name} " \
+        "JOIN #{Project.table_name} prj ON prj.id = #{Issue.table_name}.project_id " \
+        "WHERE (#{core_condition})"
+
+      if watched_subquery
+        # prj_clause is applied inside the watcher subquery only (see
+        # watched_subquery above): applying it at this level too would reference
+        # the "projects" table in scopes where it is not available (e.g. the
+        # LEFT OUTER JOIN in TimeEntry.left_join_issue), breaking the query.
+        "( #{Issue.table_name}.id IN ( #{core_subquery} UNION #{watched_subquery} ) )"
+      else
+        "( #{super(user, options)} )"
+      end
     end
     
     # patch act_as_activity_provider
@@ -113,8 +166,20 @@ module ExtendedWatchersIssuePatch
   
   module ExtendedWatchersIssueInstancePatch
     
+    # Mirror of the SQL watcher clause: watching discloses an issue only while
+    # the project is usable, the issues module is enabled and the user is active.
+    def watcher_visibility_granted?(user)
+      return false if user.nil? || !user.logged? || user.locked?
+      # Issues being imported/created may not have a project yet, and
+      # Issue#visible? is called by safe_attributes in that phase.
+      return false if self.project.nil?
+      return false if self.project.archived? || self.project.scheduled_for_deletion?
+      return false unless self.project.enabled_modules.any? {|m| m.name == ExtendedWatchersIssuePatch.view_issues_project_module}
+      self.indirect_watcher_users.include?(user)
+    end
+
     def visible?(usr=nil)
-      return true if Setting.plugin_redmine_extended_watchers["policy"] == "extended" && self.indirect_watcher_users.include?(usr || User.current)
+      return true if Setting.plugin_redmine_extended_watchers["policy"] == "extended" && watcher_visibility_granted?(usr || User.current)
       
       (usr || User.current).allowed_to?(:view_issues, self.project, {issue: true}) do |role, user|
         visible = if user.logged?
@@ -190,8 +255,16 @@ module ExtendedWatchersIssuePatch
         columns[index] = QueryColumn.new(
           :total_estimated_hours,
           sortable: lambda {
+            condition = Issue.visible_condition(User.current)
+
+            # Rewrite every "issues" to "subtasks" first; then restore the
+            # watcher branch's table name (aliased as "realissue") and fix the
+            # FROM clause of the (now unmarked) core branch.
+            condition = condition.gsub(/\bissues\b/, 'subtasks')
+            condition = condition.gsub(/subtasks realissue/, 'issues realissue')
+            condition = condition.gsub(/FROM +(\"|\`|\')?subtasks[^ ]?/, "FROM #{Issue.table_name} subtasks")
             "COALESCE((SELECT SUM(estimated_hours) FROM #{Issue.table_name} subtasks" \
-            " WHERE #{Issue.visible_condition(User.current).gsub(/\bissues\b/, 'subtasks').gsub(/FROM +(\"|\`|\')?subtasks[^ ]?/, "FROM #{Issue.table_name} subtasks")}" \
+            " WHERE #{condition}" \
             "       AND subtasks.root_id = #{Issue.table_name}.root_id AND subtasks.lft >= #{Issue.table_name}.lft AND subtasks.rgt <= #{Issue.table_name}.rgt), 0)"
           },
           default_order: 'desc'
