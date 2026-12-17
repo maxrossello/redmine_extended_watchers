@@ -1,5 +1,5 @@
 # Extended Watchers plugin for Redmine
-# Copyright (C) 2013-2021  Massimo Rossello
+# Copyright (C) 2013-  Massimo Rossello
 #
 # This program is free software; you can redistribute it and/or
 # modify it under the terms of the GNU General Public License
@@ -18,18 +18,13 @@
 require_dependency 'principal'
 
 module ExtendedWatchersPrincipalPatch
-  
-  extend ActiveSupport::Concern
-  
-  included do
-    def assignable_watchers
-      return super if Setting.plugin_redmine_extended_watchers["policy"] == "default"
-      # omitted visible for we want to add any principal to grant visibility
-      return active.where(:type => ['User', 'Group'])
-    end
+  def assignable_watchers
+    return super if Setting.plugin_redmine_extended_watchers["policy"] != "extended"
+    # omitted visible for we want to add any principal to grant visibility
+    return active.where(:type => ['User', 'Group'])
   end
 end
 
 unless Principal.singleton_class.included_modules.include?(ExtendedWatchersPrincipalPatch)
-  Principal.singleton_class.send(:prepend, ExtendedWatchersPrincipalPatch)
+  Principal.singleton_class.prepend(ExtendedWatchersPrincipalPatch)
 end

@@ -1,5 +1,5 @@
 # Extended Watchers plugin for Redmine
-# Copyright (C) 2013-2020  Massimo Rossello
+# Copyright (C) 2013-  Massimo Rossello
 #
 # This program is free software; you can redistribute it and/or
 # modify it under the terms of the GNU General Public License
@@ -26,6 +26,26 @@ end
 
 
 module ExtendedWatchersIssuePatch
+  # EXISTS على enabled_modules داخل OR مع issues.id يُنفَّذ لكل معاملة؛ نستبدله بقائمة مشاريع ثابتة (نفس المعنى)
+  ISSUE_TRACKING_CACHE_SECONDS = 15
+
+  def self.issue_tracking_project_ids
+    now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    if @it_ids.nil? || (now - @it_at) > ISSUE_TRACKING_CACHE_SECONDS
+      @it_ids = EnabledModule.where(:name => 'issue_tracking').distinct.pluck(:project_id)
+      @it_at = now
+    end
+    @it_ids
+  end
+
+  def self.inline_issue_tracking_exists(sql)
+    re = /EXISTS \(SELECT 1 AS one FROM #{Regexp.escape(EnabledModule.table_name)} em WHERE em\.project_id = #{Regexp.escape(Project.table_name)}\.id AND em\.name='issue_tracking'\)/
+    return sql unless sql =~ re
+    ids = issue_tracking_project_ids
+    list = ids.empty? ? "NULL" : ids.join(",")
+    sql.gsub(re, "#{Project.table_name}.id IN (#{list})")
+  end
+
   module ExtendedWatchersIssueClassPatch
   
     def visible_condition(user, options={})
@@ -38,16 +58,20 @@ module ExtendedWatchersIssuePatch
       prj_clause = "(" + Project.allowed_to_condition(user, :view_issues) + ") AND (" + prj_clause + ")" if user.id and user.logged? and Setting.plugin_redmine_extended_watchers["policy"] == "protected"
       
       # NOTE: Issue from is aliased to 'subtasks' to cope with IssueQuery's :total_estimated_hours QueryColumn
-      watched_issues_clause = " OR ( (#{Issue.table_name}.id IN "+
-                                       "("+
-                                            #Issue.select(:id).from("#{Issue.table_name} subtasks").joins(:watchers).
-                                            Issue.select(:id).joins(:watchers).
-                                            where("#{Watcher.table_name}.user_id" => ([user.id] + user.groups.map(&:id).compact)).to_sql +
-                                       ")"+
-                                    ") AND ( #{prj_clause} )"+
-                                  ")" if user.id && user.logged?
+      # Drive the IN list from the watchers table of the current user. The old
+      # form used "SELECT issues.id FROM issues INNER JOIN watchers ...", which
+      # made MySQL materialize a join over the whole issues table inside an OR.
+      # The result is the same set of issue ids, but the subquery is now bounded
+      # by the number of issues watched by the user (and their groups).
+      watched_issue_ids = Watcher.where(
+        :watchable_type => Issue.base_class.name,
+        :user_id => ([user.id] + user.groups.map(&:id).compact)
+      ).select(:watchable_id)
+
+      watched_issues_clause = " OR ( #{Issue.table_name}.id IN (#{watched_issue_ids.to_sql})" +
+                              " AND ( #{prj_clause} ) )" if user.id && user.logged?
   
-      "( " + super(user, options) + "#{watched_issues_clause} ) "
+      ExtendedWatchersIssuePatch.inline_issue_tracking_exists("( " + super(user, options) + "#{watched_issues_clause} ) ")
     end
     
     # patch act_as_activity_provider
@@ -134,15 +158,16 @@ module ExtendedWatchersIssuePatch
         visible
       end
     end
-  
-    # Override the acts_as_watchable default to allow any user with view issues
-    # rights to watch/see this issue.
-    def addable_watcher_users
-      return super if Setting.plugin_redmine_extended_watchers["policy"] == "default"
+
+    # true if user can be added as a watcher
+    # in extended mode, any user is candidate since watching discloses visibility
+    def valid_watcher?(user)
+      return true if Setting.plugin_redmine_extended_watchers["policy"] == "extended"
       
-      users = self.project.principals.assignable_watchers.sort - self.watcher_users
-      users.reject! {|user| !user.allowed_to?(:view_issues, self.project)}
-      users
+      return true unless respond_to?(:visible?)
+      return true unless user.is_a?(User)
+      
+      visible?(user)
     end
     
     def watched_by?(user)
@@ -155,51 +180,59 @@ module ExtendedWatchersIssuePatch
   
     # Extend the acts_as_watchable scope to report watchers through watchers groups
     def indirect_watcher_users
-      users = watcher_users.to_a
-      users.each { |g| User.in_group(g).each { |u| users << u if !users.include? u } if g.is_a?(Group) }
-      users
+      users = watcher_users.load
+    
+      users.flat_map do |user|
+        if user.is_a?(Group)
+          User.in_group(user)
+        else
+          [user]
+        end
+      end.uniq
     end
-  
+
   end
   
   
   module ExtendedWatchersIssueQueryClassPatch
     
-    extend ActiveSupport::Concern
-  
-    included do    
-      # IssueQuery replaces 'issues' with 'subtasks' over visible_condition string, to calculate the estimated hours recursively,
-      # thus additional statements are compromised.
-      # Here extending the substitution to achieve a "FROM issues subtasks" instead of "FROM subtasks" (which does not exist)
-      
-      index = IssueQuery.available_columns.find_index {|column| column.name == :total_estimated_hours}
-  
+    # IssueQuery replaces 'issues' with 'subtasks' over visible_condition string, to calculate the estimated hours recursively,
+    # thus additional statements are compromised.
+    # Here extending the substitution to achieve a "FROM issues subtasks" instead of "FROM subtasks" (which does not exist)
+
+    def available_columns
+      columns = super
+      index = columns.find_index { |column| column.name == :total_estimated_hours }
+
       if index
-        IssueQuery.available_columns[index] =
-          QueryColumn.new(
-            :total_estimated_hours,
-            :sortable => -> {
-              "COALESCE((SELECT SUM(estimated_hours) FROM #{Issue.table_name} subtasks" +
-              " WHERE #{Issue.visible_condition(User.current).gsub(/\bissues\b/, 'subtasks').gsub(/FROM +(\"|\`|\')?subtasks[^ ]?/, "FROM #{Issue.table_name} subtasks")}"+
-              "       AND subtasks.root_id = #{Issue.table_name}.root_id AND subtasks.lft >= #{Issue.table_name}.lft AND subtasks.rgt <= #{Issue.table_name}.rgt), 0)"
-            },
-            :default_order => 'desc')
+        columns[index] = QueryColumn.new(
+          :total_estimated_hours,
+          sortable: lambda {
+            "COALESCE((SELECT SUM(estimated_hours) FROM #{Issue.table_name} subtasks" \
+            " WHERE #{Issue.visible_condition(User.current).gsub(/\bissues\b/, 'subtasks').gsub(/FROM +(\"|\`|\')?subtasks[^ ]?/, "FROM #{Issue.table_name} subtasks")}" \
+            "       AND subtasks.root_id = #{Issue.table_name}.root_id AND subtasks.lft >= #{Issue.table_name}.lft AND subtasks.rgt <= #{Issue.table_name}.rgt), 0)"
+          },
+          default_order: 'desc'
+        )
       end
+
+      columns
     end
+    
   end
 end
 
 
 
 unless Issue.included_modules.include?(ExtendedWatchersIssuePatch::ExtendedWatchersIssueInstancePatch)
-    Issue.send(:prepend, ExtendedWatchersIssuePatch::ExtendedWatchersIssueInstancePatch)
+    Issue.prepend(ExtendedWatchersIssuePatch::ExtendedWatchersIssueInstancePatch)
 end
 
 unless Issue.singleton_class.included_modules.include?(ExtendedWatchersIssuePatch::ExtendedWatchersIssueClassPatch)
-  Issue.singleton_class.send(:prepend, ExtendedWatchersIssuePatch::ExtendedWatchersIssueClassPatch)
+  Issue.singleton_class.prepend(ExtendedWatchersIssuePatch::ExtendedWatchersIssueClassPatch)
 end
 
 unless IssueQuery.singleton_class.included_modules.include?(ExtendedWatchersIssuePatch::ExtendedWatchersIssueQueryClassPatch)
-  IssueQuery.singleton_class.send(:include, ExtendedWatchersIssuePatch::ExtendedWatchersIssueQueryClassPatch)
+  IssueQuery.singleton_class.prepend(ExtendedWatchersIssuePatch::ExtendedWatchersIssueQueryClassPatch)
 end
 
