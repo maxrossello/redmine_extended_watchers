@@ -2,9 +2,11 @@
 .metadata/
 .project
 .buildpath
+.pydevproject
 Gemfile.lock
 config/
-db/
+db/*
+!db/migrate/
 files/
 log/
 tmp/
