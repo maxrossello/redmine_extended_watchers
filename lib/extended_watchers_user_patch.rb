@@ -23,8 +23,11 @@ module ExtendedWatchersUserPatch
       is_allowed = super(action, context, options, &block)
       return is_allowed if is_allowed || Setting.plugin_redmine_extended_watchers["policy"] != "extended"
       
-      return false if context && context.is_a?(Project) && context.archived?
       return false if status == User::STATUS_LOCKED
+      # A project scheduled for deletion is no longer visible in the project
+      # list (see Project.allowed_to_condition patch), so it must not be
+      # soft-granted through watching either.
+      return false if context && context.is_a?(Project) && (context.archived? || context.scheduled_for_deletion?)
       
       if (options[:watchers].nil? || options[:watchers]) && self.logged? && context && context.is_a?(Project)
          if action.is_a?(Hash)
