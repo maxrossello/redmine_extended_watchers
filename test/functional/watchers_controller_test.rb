@@ -1,5 +1,5 @@
 # Extended Watchers plugin for Redmine
-# Copyright (C) 2013-2020  Massimo Rossello
+# Copyright (C) 2013-  Massimo Rossello
 #
 # This program is free software; you can redistribute it and/or
 # modify it under the terms of the GNU General Public License
@@ -15,7 +15,7 @@
 # along with this program; if not, write to the Free Software
 # Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
-require File.expand_path('../../test_helper', __FILE__)
+require_relative '../test_helper'
 
 class ExtWatchWatchersControllerTest < Redmine::ControllerTest
   tests WatchersController
@@ -26,10 +26,18 @@ class ExtWatchWatchersControllerTest < Redmine::ControllerTest
   def setup
     User.current = nil
     Role.find(2).add_permission!(:add_issue_watchers)
+    role = Role.create!(:name => 'Watcher', :issues_visibility => 'own', :permissions => [:view_issues, :edit_issues, :add_notes])
+    # issue 6 is in private project
+    member = Member.new(:project => Issue.find(6).project, :user_id => 7, :role_ids => [role.id])
+    member.save!
+    #member.reload
   end
 
-  # addable_watcher_users are the first users listed with empty search field
-  # users_for_new_watcher are the users listed after a search string is provided
+  def teardown
+    Issue.find(6).project.members.find_by(user_id: 7).role_ids = []
+  end
+
+  # users_for_new_watcher lists the principals available as watchers
 
   def test_default_users_for_new_watcher_public
     with_settings :plugin_redmine_extended_watchers => { 'policy' => 'default' } do
@@ -244,6 +252,46 @@ class ExtWatchWatchersControllerTest < Redmine::ControllerTest
       assert_no_difference('Watcher.count') do
         post :watch, :params => {:object_type => 'issue', :object_id => '1'}, :xhr => true
         assert_response 403
+      end
+    end
+  end
+
+  
+  def test_default_watch_should_not_be_allowed_with_own_visibility_only
+    @request.session[:user_id] = 2
+    with_settings :plugin_redmine_extended_watchers => { 'policy' => 'default' } do
+      assert_no_difference('Watcher.count') do
+        post :create, :params => {
+          :object_type => 'issue', :object_id => '6',
+          :watcher => {:user_id => '7'}
+        }, :xhr => true
+        assert_response :success
+      end
+    end
+  end
+  
+  def test_protected_watch_should_be_allowed_with_own_visibility_only
+    @request.session[:user_id] = 2
+    with_settings :plugin_redmine_extended_watchers => { 'policy' => 'protected' } do
+      assert_difference('Watcher.count') do
+        post :create, :params => {
+          :object_type => 'issue', :object_id => '6',
+          :watcher => {:user_id => '7'}
+        }, :xhr => true
+        assert_response :success
+      end
+    end
+  end
+  
+  def test_extended_watch_should_be_allowed_with_own_visibility_only
+    @request.session[:user_id] = 2
+    with_settings :plugin_redmine_extended_watchers => { 'policy' => 'extended' } do
+      assert_difference('Watcher.count') do
+        post :create, :params => {
+          :object_type => 'issue', :object_id => '6',
+          :watcher => {:user_id => '7'}
+        }, :xhr => true
+        assert_response :success
       end
     end
   end
@@ -574,7 +622,7 @@ class ExtWatchWatchersControllerTest < Redmine::ControllerTest
     end
   end
   
-  def test_extended_autocomplete_for_user_should_return_visible_users_public
+  def test_extended_autocomplete_for_user_should_return_all_users_public
     Role.update_all :users_visibility => 'members_of_visible_projects'
 
     hidden = User.generate!(:lastname => 'autocomplete_hidden')
@@ -587,7 +635,7 @@ class ExtWatchWatchersControllerTest < Redmine::ControllerTest
       assert_response :success
 
       assert_include visible.name, response.body
-      assert_not_include hidden.name, response.body
+      assert_include hidden.name, response.body
     end
   end
 
@@ -626,7 +674,7 @@ class ExtWatchWatchersControllerTest < Redmine::ControllerTest
     end
   end
   
-  def test_extended_autocomplete_for_user_should_return_visible_users_private
+  def test_extended_autocomplete_for_user_should_return_all_users_private
     Role.update_all :users_visibility => 'members_of_visible_projects'
 
     hidden = User.generate!(:lastname => 'autocomplete_hidden')
@@ -639,7 +687,7 @@ class ExtWatchWatchersControllerTest < Redmine::ControllerTest
       assert_response :success
 
       assert_include visible.name, response.body
-      assert_not_include hidden.name, response.body
+      assert_include hidden.name, response.body
     end
   end
   
@@ -692,7 +740,7 @@ class ExtWatchWatchersControllerTest < Redmine::ControllerTest
       assert !response.body.blank?
     end
   end
-
+	
   
   
   def test_default_watcher_user_create_refresh_in_sidebar
@@ -701,11 +749,13 @@ class ExtWatchWatchersControllerTest < Redmine::ControllerTest
       assert_difference('Watcher.count') do
         post :create, :params => {
           :object_type => 'issue', :object_id => '6',
-          :watcher => {:user_id => '4'}
+          :watcher => {:user_id => '8'}
         }, :xhr => true
         assert_response :success
-        assert_match /user-4/, response.body
+        assert_match /watchers/, response.body
+        assert_match /ajax-modal/, response.body
       end
+      assert Issue.find(6).watched_by?(User.find(8))
     end
   end
 
@@ -715,11 +765,13 @@ class ExtWatchWatchersControllerTest < Redmine::ControllerTest
       assert_difference('Watcher.count') do
         post :create, :params => {
           :object_type => 'issue', :object_id => '6',
-          :watcher => {:user_id => '4'}
+          :watcher => {:user_id => '8'}
         }, :xhr => true
         assert_response :success
-        assert_match /user-4/, response.body
+        assert_match /watchers/, response.body
+        assert_match /ajax-modal/, response.body
       end
+      assert Issue.find(6).watched_by?(User.find(8))
     end
   end
 
@@ -729,11 +781,64 @@ class ExtWatchWatchersControllerTest < Redmine::ControllerTest
       assert_difference('Watcher.count') do
         post :create, :params => {
           :object_type => 'issue', :object_id => '6',
+          :watcher => {:user_id => '8'}
+        }, :xhr => true
+        assert_response :success
+        assert_match /watchers/, response.body
+        assert_match /ajax-modal/, response.body
+      end
+      assert Issue.find(6).watched_by?(User.find(8))
+    end
+  end
+
+
+
+  # nonmember user that cannot view project issues
+  def test_default_watcher_nonmember_user_create_refresh_in_sidebar
+    @request.session[:user_id] = 2
+    with_settings :plugin_redmine_extended_watchers => { 'policy' => 'default' } do
+      assert_no_difference('Watcher.count') do
+        post :create, :params => {
+          :object_type => 'issue', :object_id => '6',
           :watcher => {:user_id => '4'}
         }, :xhr => true
         assert_response :success
-        assert_match /user-4/, response.body
+        assert_match /watchers/, response.body
+        assert_match /ajax-modal/, response.body
       end
+      assert !Issue.find(6).watched_by?(User.find(4))
+    end
+  end
+
+  def test_protected_watcher_nonmember_user_create_refresh_in_sidebar
+    @request.session[:user_id] = 2
+    with_settings :plugin_redmine_extended_watchers => { 'policy' => 'protected' } do
+      assert_no_difference('Watcher.count') do
+        post :create, :params => {
+          :object_type => 'issue', :object_id => '6',
+          :watcher => {:user_id => '4'}
+        }, :xhr => true
+        assert_response :success
+        assert_match /watchers/, response.body
+        assert_match /ajax-modal/, response.body
+      end
+      assert !Issue.find(6).watched_by?(User.find(4))
+    end
+  end
+
+  def test_extended_watcher_nonmember_user_create_refresh_in_sidebar
+    @request.session[:user_id] = 2
+    with_settings :plugin_redmine_extended_watchers => { 'policy' => 'extended' } do
+      assert_difference('Watcher.count') do
+        post :create, :params => {
+          :object_type => 'issue', :object_id => '6',
+          :watcher => {:user_id => '4'}
+        }, :xhr => true
+        assert_response :success
+        assert_match /watchers/, response.body
+        assert_match /ajax-modal/, response.body
+      end
+      assert Issue.find(6).watched_by?(User.find(4))
     end
   end
   
@@ -748,8 +853,10 @@ class ExtWatchWatchersControllerTest < Redmine::ControllerTest
           :watcher => {:user_id => '10'}
         }, :xhr => true
         assert_response :success
-        assert_match /user-10/, response.body
+        assert_match /watchers/, response.body
+        assert_match /ajax-modal/, response.body
       end
+      assert Issue.find(6).watched_by?(Group.find(10))
     end
   end
 
@@ -762,8 +869,10 @@ class ExtWatchWatchersControllerTest < Redmine::ControllerTest
           :watcher => {:user_id => '10'}
         }, :xhr => true
         assert_response :success
-        assert_match /user-10/, response.body
+        assert_match /watchers/, response.body
+        assert_match /ajax-modal/, response.body
       end
+      assert Issue.find(6).watched_by?(Group.find(10))
     end
   end
 
@@ -776,8 +885,10 @@ class ExtWatchWatchersControllerTest < Redmine::ControllerTest
           :watcher => {:user_id => '10'}
         }, :xhr => true
         assert_response :success
-        assert_match /user-10/, response.body
+        assert_match /watchers/, response.body
+        assert_match /ajax-modal/, response.body
       end
+      assert Issue.find(6).watched_by?(Group.find(10))
     end
   end
 

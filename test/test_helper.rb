@@ -2,6 +2,7 @@
 
 # Redmine - project management software
 # Copyright (C) 2006-2022  Jean-Philippe Lang
+# Copyright (C) 2013-  Massimo Rossello
 #
 # This program is free software; you can redistribute it and/or
 # modify it under the terms of the GNU General Public License
@@ -19,7 +20,7 @@
 
 if ENV["COVERAGE"]
   require 'simplecov'
-  require File.expand_path(File.dirname(__FILE__) + "/coverage/html_formatter")
+  require_relative 'coverage/html_formatter'
   SimpleCov.formatter = Redmine::Coverage::HtmlFormatter
   SimpleCov.start 'rails'
 end
@@ -55,6 +56,9 @@ class ActionView::TestCase
 end
 
 class ActiveSupport::TestCase
+  teardown do
+    ExtendedWatchersProjectPatch::ExtendedWatchersCurrent.reset if defined?(ExtendedWatchersProjectPatch::ExtendedWatchersCurrent)
+  end
   parallelize(workers: 1)
 
   include ActionDispatch::TestProcess
