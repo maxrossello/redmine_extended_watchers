@@ -16,3 +16,7 @@ public/
 coverage/
 plugins/
 themes/
+.bundle/
+.envrc
+.vscode/
+
