@@ -19,10 +19,52 @@ require_dependency 'user'
 
 module ExtendedWatchersProjectPatch
 
-   def allowed_to_condition(user, permission, options={})
-     condition = super(user, permission, options)
-     return condition if (permission != :view_project or (setting = Setting.plugin_redmine_extended_watchers["policy"]) == "default")
+  # Request-scoped cache of project ids per module. Reset at the end of each
+  # request by ActionDispatch::Executor, so a module's project set is queried
+  # at most once per request.
+  class ExtendedWatchersCurrent < ActiveSupport::CurrentAttributes
+    attribute :module_project_ids
+  end
 
+  def self.cached_project_ids_for_module(module_name)
+    cache = ExtendedWatchersCurrent.module_project_ids ||= {}
+    cache[module_name] ||= EnabledModule.where(:name => module_name).distinct.pluck(:project_id)
+  end
+
+  # Build the module-enabled check as a literal IN list instead of letting the
+  # core emit a correlated EXISTS. MySQL cannot decorrelate that EXISTS into a
+  # semi-join when the condition is combined with an OR (the watcher clause),
+  # and ends up re-running it for every issue row.
+  def self.module_project_ids_condition(module_name)
+    ids = cached_project_ids_for_module(module_name)
+    "#{Project.table_name}.id IN (#{ids.empty? ? 'NULL' : ids.join(',')})"
+  rescue ActiveRecord::ActiveRecordError
+    # DB not available yet (e.g. db:create): fall back to the core EXISTS.
+    nil
+  end
+
+   def allowed_to_condition(user, permission, options={})
+     skip_pre_condition = options[:skip_pre_condition]
+
+     # Ask the core to skip its own module pre-condition and inject an equivalent
+     # literal IN list at the front, so the condition stays a flat conjunction.
+     # Only :view_issues is affected: it is the permission whose EXISTS gets
+     # entangled in the watcher OR inside Issue.visible_condition.
+     perm = Redmine::AccessControl.permission(permission)
+     module_condition =
+       if permission == :view_issues && perm && perm.project_module && !skip_pre_condition
+         ExtendedWatchersProjectPatch.module_project_ids_condition(perm.project_module.to_s)
+       end
+
+     if module_condition
+       condition = super(user, permission, options.merge(:skip_pre_condition => true))
+       condition = "#{module_condition} AND (#{condition})"
+     else
+       condition = super(user, permission, options)
+     end
+
+     return condition if (permission != :view_project or (setting = Setting.plugin_redmine_extended_watchers["policy"]) == "default")
+     
      # Drive the subquery from the watcher rows of the current user instead of
      # joining projects with the whole issues table and evaluating the complete
      # issue visibility condition for every issue. With a large issues table the
