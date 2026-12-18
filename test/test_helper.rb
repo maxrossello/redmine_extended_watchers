@@ -56,6 +56,9 @@ class ActionView::TestCase
 end
 
 class ActiveSupport::TestCase
+  teardown do
+    ExtendedWatchersProjectPatch::ExtendedWatchersCurrent.reset if defined?(ExtendedWatchersProjectPatch::ExtendedWatchersCurrent)
+  end
   parallelize(workers: 1)
 
   include ActionDispatch::TestProcess
